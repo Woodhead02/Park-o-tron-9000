@@ -1,0 +1,100 @@
+# =====================================================================================
+#  OPTIONAL: faster "car in doorway" for a Konnected GDO blaQ
+# =====================================================================================
+#
+#  Why: on some Chamberlain/LiftMaster openers the "Obstruction" the blaQ reports
+#  shows up 3-4 seconds after something breaks the beam. This reads the photo-eye
+#  line directly instead, so red comes on within a fraction of a second.
+#
+#  Wiring (one wire + one diode, nothing cut, nothing in series):
+#    opener photo-eye SIGNAL terminal -> diode (striped end toward the opener)
+#    -> blaQ extra input 1. Any small diode works (1N4148, 1N5819, etc.).
+#    The diode only lets the eye line pull the input low; nothing is pushed
+#    back into the opener's safety circuit.
+#
+#  Firmware: in ESPHome Builder, "Take control" of your blaQ, keep its config and
+#  paste everything from "globals:" down at the end. Then, in the Park-o-tron
+#  config, point obstruction_entity at the new "Beam Blocked" sensor, e.g.
+#    obstruction_entity: binary_sensor.gdo_blaq_beam_blocked
+#
+#  How it works: while the door is open and the beam is clear, the eyes pulse the
+#  line ~150 times a second. No pulses for 0.2 s = blocked. The opener only powers
+#  the eyes while the door is open, so it ignores the first 2.5 s after the door
+#  starts moving and does nothing while the door is closed.
+#
+#  Do this at your own risk. If you are not comfortable at the opener's terminals,
+#  skip it: the light works fine with the normal Obstruction sensor, just slower.
+#
+#  Example of a full blaQ config with this added:
+#
+#    substitutions:
+#      name: konnected
+#      friendly_name: GDO blaQ
+#    packages:
+#      blaq: github://konnected-io/konnected-esphome/garage-door-GDOv2-Q.yaml@master
+#    (then everything below)
+# =====================================================================================
+
+globals:
+  - id: beam_quiet_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: beam_open_since
+    type: uint32_t
+    initial_value: '0'
+  - id: beam_blocked_now
+    type: bool
+    initial_value: 'false'
+  - id: beam_last_count
+    type: float
+    initial_value: '0'
+
+sensor:
+  - platform: pulse_counter
+    id: beam_pulses
+    internal: true
+    pin:
+      number: GPIO5
+      mode: INPUT_PULLUP
+    count_mode:
+      rising_edge: DISABLE
+      falling_edge: INCREMENT
+    internal_filter: 13us
+    update_interval: 50ms
+    on_raw_value:
+      then:
+        - lambda: |-
+            const uint32_t now = millis();
+            const float n = x / 1200.0f;            // pulses/min -> dips in this 50 ms window
+            id(beam_last_count) = n;
+            const bool door_closed = id(gdo_door).position <= 0.0f &&
+                                     id(gdo_door).current_operation == COVER_OPERATION_IDLE;
+            if (door_closed) {
+              id(beam_open_since) = 0;
+              id(beam_quiet_ms) = 0;
+              id(beam_blocked_now) = false;
+              return;
+            }
+            if (id(beam_open_since) == 0) id(beam_open_since) = now;
+            if (n >= 0.5f) {                          // any dip = beam clear
+              id(beam_quiet_ms) = 0;
+              id(beam_blocked_now) = false;
+            } else {
+              id(beam_quiet_ms) += 50;
+              // eyes wake when the door starts moving: give them 2.5 s before trusting silence
+              if (id(beam_quiet_ms) >= 200 && now - id(beam_open_since) > 2500)
+                id(beam_blocked_now) = true;
+            }
+  - platform: template
+    name: Beam Pulses per 50ms
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: return id(beam_last_count);
+
+binary_sensor:
+  - platform: template
+    name: Beam Blocked
+    id: beam_blocked
+    device_class: problem
+    lambda: return id(beam_blocked_now);

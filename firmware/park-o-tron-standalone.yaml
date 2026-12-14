@@ -1,0 +1,351 @@
+# =====================================================================================
+#  Park-o-tron 9000  -  STANDALONE VERSION  (parking distance gauge only)
+# =====================================================================================
+#
+#  Needs: nothing but power. No Home Assistant, no garage door controller.
+#  You set it up from its own web page (any phone or laptop browser).
+#
+#  What the ring does:
+#
+#    Car pulling in ....... PARKING GAUGE: the ring fills green, then amber, then red
+#                           at your stop point, and flashes red if you go too far.
+#    Car parked ........... turns off 20 s after the car stops moving.
+#    Car backing out ...... stays off. The gauge is ready again once the car has
+#                           left the approach zone.
+#
+#  Set your stop point: park where you want the car to stop, open the light's web
+#  page and press "Set Parking Distance". Done.
+#
+#    - On your Wi-Fi:  http://park-o-tron.local  (or its IP address)
+#    - No Wi-Fi set:   join the "Park-o-tron Setup" hotspot, then open http://192.168.4.1
+#
+#  It also works with Home Assistant if you have it (it shows up as an ESPHome device),
+#  but nothing depends on it.
+# =====================================================================================
+
+substitutions:
+  name: park-o-tron
+  friendly_name: Park-o-tron
+
+  # Password for the setup hotspot (8+ characters). Change it.
+  setup_password: "parkotron9000"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  area: Garage
+  on_boot:
+    # The Feather has a power switch for its STEMMA QT port (distance sensor) and the
+    # temperature sensor. Turn it on before the sensors start.
+    priority: 700
+    then:
+      - output.turn_on: i2c_power
+      - output.turn_on: onboard_led_power
+
+esp32:
+  board: adafruit_feather_esp32s2
+  framework:
+    type: esp-idf
+
+logger:
+
+# Optional Home Assistant connection. Not needed. reboot_timeout 0s stops the device
+# from restarting every 15 minutes when there is no Home Assistant.
+api:
+  reboot_timeout: 0s
+
+# The device's own web page: settings, the "Set Parking Distance" button, live distance.
+# local: true keeps the page working without internet.
+web_server:
+  port: 80
+  version: 3
+  local: true
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s        # keep running (and parking) even with no Wi-Fi
+  # No Wi-Fi? It opens its own hotspot. Join it and open http://192.168.4.1
+  ap:
+    ssid: Park-o-tron Setup
+    password: ${setup_password}
+
+captive_portal:
+
+# -------------------------------------------------------------------------------------
+#  Feather power switches
+# -------------------------------------------------------------------------------------
+output:
+  - platform: gpio
+    id: i2c_power          # STEMMA QT port + BME280 power
+    pin: GPIO7
+  - platform: gpio
+    id: onboard_led_power  # power for the Feather's own little LED
+    pin: GPIO21
+
+i2c:
+  sda: GPIO3
+  scl: GPIO4
+  scan: true
+  frequency: 400kHz
+
+# -------------------------------------------------------------------------------------
+#  The LED ring
+# -------------------------------------------------------------------------------------
+light:
+  - platform: esp32_rmt_led_strip
+    id: ring
+    name: Ring
+    pin: GPIO5            # Feather pin labelled "5"
+    num_leds: 24
+    rmt_symbols: 64       # the ESP32-S2 has little LED memory; 64 per strip lets two strips work
+    chipset: WS2812
+    channel_colors: GRB
+    # Caps the brightness at 45% so the ring never pulls more than USB can give.
+    # It is still plenty bright in a garage.
+    color_correct: [45%, 45%, 45%]
+    default_transition_length: 300ms
+    restore_mode: ALWAYS_OFF
+    effects:
+      # The parking gauge. Draws how close the car is to the stop point.
+      - addressable_lambda:
+          name: Parking Gauge
+          update_interval: 50ms
+          lambda: |-
+            const int n = it.size();
+            const float d = id(gauge_distance);           // car distance in metres
+            const float stop = id(stop_distance).state;   // where you want to stop
+            const float zone = id(approach_zone).state;   // how far out the gauge starts
+            if (std::isnan(d) || zone <= 0.0f) { it.all() = Color::BLACK; return; }
+            // More than 5 cm past the stop point: whole ring flashes red.
+            if (d < stop - 0.05f) {
+              it.all() = ((millis() / 250) % 2) ? Color(255, 0, 0) : Color::BLACK;
+              return;
+            }
+            // f = 0 at the far edge of the zone, 1 at the stop point.
+            float f = (stop + zone - d) / zone;
+            if (f < 0.0f) f = 0.0f;
+            if (f > 1.0f) f = 1.0f;
+            // Green far away, amber for the last third, red at the stop point.
+            Color c = (d <= stop + 0.02f) ? Color(255, 0, 0)
+                    : (f > 0.66f)         ? Color(255, 115, 0)
+                                          : Color(0, 255, 0);
+            int lit = (int) roundf(f * n);
+            if (lit < 1) lit = 1;
+            // Fill clockwise from the first LED.
+            for (int i = 0; i < n; i++) it[i] = (i < lit) ? c : Color::BLACK;
+
+  # The Feather's own built-in LED. Handy for testing: if this lights up but the
+  # ring doesn't, the firmware is fine and the ring wiring is the problem.
+  - platform: esp32_rmt_led_strip
+    id: onboard_led
+    name: Onboard LED
+    pin: GPIO33
+    num_leds: 1
+    rmt_symbols: 64
+    chipset: WS2812
+    channel_colors: GRB
+    restore_mode: ALWAYS_OFF
+    entity_category: diagnostic
+
+text_sensor:
+  # Shows what the light is doing right now, in plain words.
+  - platform: template
+    id: signal_state
+    name: Signal State
+    icon: mdi:car-brake-alert
+
+# -------------------------------------------------------------------------------------
+#  Settings (on the web page, and in Home Assistant if you use it; saved on the device)
+# -------------------------------------------------------------------------------------
+switch:
+  - platform: template
+    id: enabled
+    name: Signal Enabled           # turn the whole light on or off
+    icon: mdi:traffic-light
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+button:
+  # Park where you want to stop, then press this. It saves the current distance.
+  - platform: template
+    id: set_parking_distance
+    name: Set Parking Distance
+    icon: mdi:car-arrow-right
+    on_press:
+      - if:
+          condition:
+            lambda: 'return id(car_distance_raw).has_state() && !std::isnan(id(car_distance_raw).state);'
+          then:
+            - number.set:
+                id: stop_distance
+                value: !lambda 'return id(car_distance_raw).state;'
+            - logger.log:
+                format: "Parking stop point set to %.3f m"
+                args: ['id(car_distance_raw).state']
+          else:
+            - logger.log:
+                level: WARN
+                format: "No distance reading; stop point not changed"
+
+number:
+  - platform: template
+    id: stop_distance
+    name: Parking Stop Distance    # where the gauge turns red (set by the button above)
+    icon: mdi:car-brake-parking
+    min_value: 0.05
+    max_value: 4.0
+    step: 0.01
+    initial_value: 0.5
+    unit_of_measurement: m
+    mode: box
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    id: approach_zone
+    name: Approach Zone            # how far before the stop point the gauge starts
+    icon: mdi:arrow-collapse-horizontal
+    min_value: 0.3
+    max_value: 3.0
+    step: 0.05
+    initial_value: 1.5
+    unit_of_measurement: m
+    mode: box
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+
+# -------------------------------------------------------------------------------------
+#  Sensors
+# -------------------------------------------------------------------------------------
+sensor:
+  # Bonus: garage temperature, humidity and pressure from the Feather's BME280.
+  - platform: bme280_i2c
+    address: 0x77
+    update_interval: 60s
+    temperature:
+      name: Temperature
+      filters:
+        # The board warms itself a little. Compare with a thermometer and adjust.
+        - offset: -2.0
+    humidity:
+      name: Humidity
+    pressure:
+      name: Pressure
+
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s
+
+  # The distance sensor (SparkFun VL53L1X on the STEMMA QT / Qwiic port).
+  # Fast reading used by the ring (10 per second)...
+  - platform: vl53l1x
+    id: car_distance_raw
+    internal: true
+    distance_mode: long     # up to about 4 m
+    timing_budget: 50ms
+    update_interval: 100ms
+    filters:
+      - median:
+          window_size: 5
+          send_every: 1
+
+  # ...and a calmer copy for the web page / Home Assistant (every 5 s, or on a 3 cm change).
+  - platform: copy
+    source_id: car_distance_raw
+    id: car_distance
+    name: Car Distance
+    filters:
+      - or:
+          - throttle: 5s
+          - delta: 0.03
+
+# -------------------------------------------------------------------------------------
+#  The brains: runs 10 times a second and picks what the ring should show
+# -------------------------------------------------------------------------------------
+globals:
+  - id: mode            # 0 off, 1 parking gauge
+    type: int
+    initial_value: '-1'
+  - id: gauge_done      # gauge already shown for this car; resets when the car leaves
+    type: bool
+    initial_value: 'false'
+  - id: gauge_distance  # distance the Parking Gauge draws
+    type: float
+    initial_value: 'NAN'
+  - id: anchor_distance # last distance that counted as "the car moved"
+    type: float
+    initial_value: 'NAN'
+  - id: last_move       # when the car last moved more than 4 cm
+    type: uint32_t
+    initial_value: '0'
+  - id: approaching     # was that last move toward the wall?
+    type: bool
+    initial_value: 'false'
+
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          const uint32_t now = millis() | 1;   // never 0, because 0 means "not set"
+          int m = 0;
+
+          // ---- is the car moving, and which way? ----
+          const float d = id(car_distance_raw).has_state() ? id(car_distance_raw).state : NAN;
+          id(gauge_distance) = d;
+          if (!std::isnan(d)) {
+            if (std::isnan(id(anchor_distance)) || fabsf(d - id(anchor_distance)) > 0.04f) {
+              if (!std::isnan(id(anchor_distance))) id(approaching) = d < id(anchor_distance);
+              id(anchor_distance) = d;
+              id(last_move) = now;
+            }
+          }
+          const float zone_end = id(stop_distance).state + id(approach_zone).state;
+          const bool in_zone = !std::isnan(d) && d < zone_end;
+          const bool moving = id(last_move) != 0 && now - id(last_move) < 20000;   // moved in the last 20 s
+
+          // Car gone (nothing in the zone, with 10 cm of slack): ready for the next arrival.
+          if (std::isnan(d) || d > zone_end + 0.10f) id(gauge_done) = false;
+
+          if (!id(enabled).state) {
+            m = 0;
+          } else if (!id(gauge_done) && in_zone && moving && (id(approaching) || id(mode) == 1)) {
+            m = 1;                                  // pulling in (small back-ups keep it on)
+          } else if (id(mode) == 1) {
+            id(gauge_done) = true;                  // car stopped for 20 s: parked, done
+            m = 0;
+          } else {
+            m = 0;
+          }
+
+          if (m != id(mode)) {
+            id(mode) = m;
+            id(apply_mode).execute();
+          }
+
+# Turns the chosen mode into ring colours.
+script:
+  - id: apply_mode
+    mode: restart
+    then:
+      - lambda: |-
+          id(signal_state).publish_state(id(mode) == 1 ? "Parking" : "Off");
+      - if:
+          condition:
+            lambda: 'return id(mode) == 1;'
+          then:
+            - light.turn_on:
+                id: ring
+                brightness: 100%
+                effect: Parking Gauge
+          else:
+            - light.turn_off:
+                id: ring
+                transition_length: 2s
